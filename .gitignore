@@ -1,0 +1,40 @@
+# ---- Java / Maven ----
+target/
+*.class
+*.jar
+*.war
+!.mvn/wrapper/maven-wrapper.jar
+.mvn/timing.properties
+
+# ---- IDE ----
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.project
+.classpath
+
+# ---- 前端 ----
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+
+# ---- 日志 / 临时文件 ----
+logs/
+*.log
+*.tmp
+
+# ---- 系统文件 ----
+.DS_Store
+Thumbs.db
+
+# ---- 本地练习靶场 / 运行时产物（不随仓库发布） ----
+labs/
+work/
+.screenshots/
+derby.log

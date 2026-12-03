@@ -1,0 +1,32 @@
+server:
+  port: 8088
+  shutdown: graceful
+
+spring:
+  application:
+    name: monitor-service
+
+nacos:
+  monitor:
+    server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+    # 命名空间 ID；留空 = public
+    namespace: ${NACOS_NAMESPACE:}
+    group: ${NACOS_GROUP:DEFAULT_GROUP}
+    # Nacos 开启鉴权时再填写
+    username: ${NACOS_USERNAME:}
+    password: ${NACOS_PASSWORD:}
+    connect-timeout: 3s
+    read-timeout: 5s
+    page-size: 100
+
+app:
+  cors:
+    allowed-origins: "${CORS_ALLOWED_ORIGINS:http://localhost:*,http://127.0.0.1:*}"
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    com.shownacos: info

@@ -1,0 +1,71 @@
+server:
+  port: 8089
+
+spring:
+  application:
+    name: novel-service
+  servlet:
+    multipart:
+      # 本地图片 / 视频与 TXT 小说上传上限
+      max-file-size: 100MB
+      max-request-size: 120MB
+  cloud:
+    nacos:
+      discovery:
+        server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/${MYSQL_DATABASE:show_nacos}?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    username: ${MYSQL_USERNAME:root}
+    password: ${MYSQL_PASSWORD:root}
+    hikari:
+      maximum-pool-size: 10
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+
+novel:
+  crawl:
+    # 单次请求超时时间
+    timeout-ms: 12000
+    # 章节抓取并发数，过高容易被目标站点限流
+    concurrency: 4
+    # 请求间隔，礼貌抓取
+    request-interval-ms: 120
+    # 单本小说允许的最大章节数
+    max-chapters: 2000
+    # 是否允许抓取内网 / 本机地址：本地联调时可设为 true
+    allow-private: ${NOVEL_ALLOW_PRIVATE:false}
+    max-errors: 20
+  generate:
+    # 本机 ComfyUI 地址
+    comfy-url: ${COMFY_URL:http://127.0.0.1:8188}
+    # 轮询生成结果的间隔
+    poll-interval-ms: 2000
+    # 单张图片 / 单个视频的生成超时
+    image-timeout-ms: 300000
+    video-timeout-ms: 900000
+    # 长文本自动分段的最大段数（= 最多生成几张 / 几个视频）
+    max-segments: 9
+
+app:
+  cors:
+    allowed-origins: "${CORS_ALLOWED_ORIGINS:http://localhost:*,http://127.0.0.1:*}"
+
+# 视觉大模型（图生文）：api-key 留空则自动走本地规则兜底
+ai:
+  vision:
+    provider: ${AI_VISION_PROVIDER:zhipu} # 可选 zhipu / qwen
+    api-key: ${AI_VISION_API_KEY:}
+    timeout-seconds: 30
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    com.shownacos: info
