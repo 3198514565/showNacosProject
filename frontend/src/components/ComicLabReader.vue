@@ -84,7 +84,19 @@ function attachTsPlayer(element, url) {
   try {
     const player = mpegts.createPlayer(
       { type: 'mpegts', isLive: false, url },
-      { enableWorker: true, lazyLoad: false, autoCleanupSourceBuffer: true },
+      {
+        enableWorker: true,
+        // 长视频必须按需加载：原来 lazyLoad 关掉，mpegts.js 会一路把整个 TS 转封装进
+        // MSE SourceBuffer，撑到配额抛 QuotaExceededError 后它只会挂起转封装任务，
+        // 而挂起路径不注册 timeupdate，永远不会恢复——于是长视频播到缓冲末尾（约 9 分钟）就卡死。
+        lazyLoad: true,
+        lazyLoadMaxDuration: 3 * 60,
+        lazyLoadRecoverDuration: 30,
+        // 播过去的老数据及时清掉，避免累积撑爆配额
+        autoCleanupSourceBuffer: true,
+        autoCleanupMaxBackwardDuration: 3 * 60,
+        autoCleanupMinBackwardDuration: 2 * 60,
+      },
     )
     element._comicLabTsPlayer = player
     player.on(mpegts.Events.ERROR, (_type, _details, info) => {
@@ -198,7 +210,7 @@ onUnmounted(() => {
           <div class="min-w-0 flex-1">
             <h2 class="truncate text-sm font-semibold sm:text-base">{{ book?.title || '正在打开漫画' }}</h2>
             <p class="mt-0.5 text-[11px] text-slate-400">
-              {{ chapter ? `${chapter.title} · ${images.length} 张图片` : '按目录顺序阅读' }}
+              {{ chapter ? `${chapter.title} · ${images.length} ${isVideoChapter ? '段视频' : '张图片'}` : '按目录顺序阅读' }}
             </p>
           </div>
 

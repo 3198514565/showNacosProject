@@ -12,6 +12,7 @@ import {
   FileArchive,
   Library,
   Loader2,
+  Play,
   RefreshCw,
   Search,
   Settings,
@@ -19,7 +20,14 @@ import {
   Square,
   X,
 } from 'lucide-vue-next'
-import { downloadComicLabChapters, fetchComicLabLibrary, parseComicLab } from '../api/comicLab'
+import {
+  comicLabMovieDownloadUrl,
+  downloadComicLabChapters,
+  ensureComicLabMovie,
+  fetchComicLabLibrary,
+  parseComicLab,
+  parseComicLabMovie,
+} from '../api/comicLab'
 import ComicLabReader from '../components/ComicLabReader.vue'
 import ComicLabTargetPanel from '../components/ComicLabTargetPanel.vue'
 
@@ -30,6 +38,9 @@ const HLS_BATCH_SIZE = 1
 
 const url = ref(SAMPLE_URL)
 const work = ref(null)
+const listing = ref([])
+const movie = ref(null)
+const moviePreparing = ref(false)
 const selectedChapterIds = ref([])
 const loading = ref(false)
 const downloading = ref(false)
@@ -46,12 +57,34 @@ const targetPanelOpen = ref(false)
 const busy = computed(() => loading.value || downloading.value)
 const selectedCount = computed(() => selectedChapterIds.value.length)
 const vipChapters = computed(() => work.value?.chapters.filter((chapter) => chapter.vip) || [])
+const movieDownloadHref = computed(() => (movie.value ? comicLabMovieDownloadUrl(movie.value.pageUrl) : ''))
+
+/** 视频详情页路径形如 /h5/pages/movie/movie-look.html */
+function isMovieUrl(raw) {
+  try {
+    return /\/movie\//i.test(new URL(raw).pathname)
+  } catch (error) {
+    return false
+  }
+}
+
+function formatSeconds(seconds) {
+  if (!seconds || seconds <= 0) return ''
+  const total = Math.round(seconds)
+  const hours = Math.floor(total / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  const rest = total % 60
+  const pad = (value) => String(value).padStart(2, '0')
+  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(rest)}` : `${minutes}:${pad(rest)}`
+}
 
 async function handleParse() {
   if (busy.value) return
   error.value = ''
   notice.value = ''
   work.value = null
+  listing.value = []
+  movie.value = null
   selectedChapterIds.value = []
   if (!url.value.trim()) {
     error.value = '请输入靶场漫画作品地址'
@@ -60,7 +93,19 @@ async function handleParse() {
 
   loading.value = true
   try {
-    work.value = await parseComicLab(url.value.trim())
+    const raw = url.value.trim()
+    if (isMovieUrl(raw)) {
+      movie.value = await parseComicLabMovie(raw)
+      notice.value = `已获取完整版视频：${movie.value.duration || formatSeconds(movie.value.totalSeconds)}，共 ${movie.value.segmentCount} 个分片`
+      return
+    }
+    const result = await parseComicLab(raw)
+    if (result.listing && result.listing.length) {
+      listing.value = result.listing
+      notice.value = `这是作品列表页，共 ${result.listing.length} 部作品，点击任意作品继续解析`
+      return
+    }
+    work.value = result
     url.value = work.value.pageUrl
     notice.value = `解析成功，共 ${work.value.chapterCount} 个章节，其中 ${work.value.vipCount} 个 VIP 章节`
   } catch (err) {
@@ -68,6 +113,12 @@ async function handleParse() {
   } finally {
     loading.value = false
   }
+}
+
+/** 列表页选中作品后回填详情页地址并继续解析 */
+function pickListingItem(item) {
+  url.value = item.pageUrl
+  handleParse()
 }
 
 function toggleChapter(chapterId) {
@@ -165,9 +216,35 @@ async function handleDownloadAll() {
   }
 }
 
+/** 解析后直接在线播放：后端确保入库（首次会先下载完整版），随后打开阅读器 */
+async function handleMoviePlay() {
+  if (!movie.value || moviePreparing.value) return
+  moviePreparing.value = true
+  notice.value = '正在准备视频，首次播放需要先下载完整版，可能需要几十秒…'
+  error.value = ''
+  try {
+    const play = await ensureComicLabMovie(movie.value.pageUrl)
+    await loadLibrary(1)
+    notice.value = play.downloaded ? '视频已下载并加入视频库，开始播放' : '视频已在视频库中，开始播放'
+    openReader({ targetId: play.targetId, workId: play.workId })
+  } catch (err) {
+    error.value = err.message || '视频准备失败'
+  } finally {
+    moviePreparing.value = false
+  }
+}
+
+/** 视频下载由浏览器直连后端完成，下载结束后视频会写入库，这里延时刷新一次目录 */
+function handleMovieDownload() {
+  notice.value = '正在下载完整视频，完成后会自动加入下方视频库；大文件可能需要几分钟，也可稍后点「刷新目录」'
+  setTimeout(() => loadLibrary(1), 20000)
+}
+
 function clearResult() {
   if (busy.value) return
   work.value = null
+  listing.value = []
+  movie.value = null
   selectedChapterIds.value = []
   error.value = ''
   notice.value = ''
@@ -210,6 +287,8 @@ function openReader(book) {
 function useTarget(target) {
   targetPanelOpen.value = false
   work.value = null
+  listing.value = []
+  movie.value = null
   selectedChapterIds.value = []
   error.value = ''
   url.value = target.sampleUrl
@@ -288,7 +367,7 @@ onMounted(() => loadLibrary(1))
             {{ loading ? '正在解析' : '解析作品' }}
           </button>
           <button
-            v-if="work"
+            v-if="work || listing.length || movie"
             type="button"
             :disabled="busy"
             class="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 px-4 py-3 text-sm text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/5"
@@ -299,6 +378,10 @@ onMounted(() => loadLibrary(1))
           </button>
         </div>
       </form>
+
+      <p class="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
+        支持同一域名下的任意作品详情页（旧版 /h5/、新版 /ui_ojbk/）；也可以直接粘贴首页或分类列表页（如 /h5/?cid=26），解析后会列出作品供选择；视频播放页（/h5/pages/movie/movie-look.html?id=…）会解析完整版并支持下载。
+      </p>
 
       <div
         v-if="error"
@@ -317,6 +400,95 @@ onMounted(() => loadLibrary(1))
 
       <div v-if="downloading" class="mt-4 h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-white/5">
         <div class="h-full w-2/3 animate-pulse rounded-full bg-gradient-to-r from-rose-500 to-amber-400"></div>
+      </div>
+    </section>
+
+    <section
+      v-if="listing.length"
+      class="mt-5 rounded-2xl border border-slate-200/80 bg-white/80 p-5 shadow-sm backdrop-blur dark:border-white/10 dark:bg-slate-900/60 sm:p-6"
+    >
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p class="text-[11px] font-medium uppercase tracking-wider text-rose-500">列表页</p>
+          <h2 class="mt-1 text-lg font-semibold">共 {{ listing.length }} 部作品，点击任意作品继续解析</h2>
+        </div>
+        <span class="text-xs text-slate-500 dark:text-slate-400">列表页地址本身不含章节，需先选择作品</span>
+      </div>
+
+      <div class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+        <button
+          v-for="item in listing"
+          :key="item.workId"
+          type="button"
+          :disabled="busy"
+          class="group overflow-hidden rounded-xl border border-slate-200 bg-white text-left transition-colors hover:border-rose-300 disabled:opacity-60 dark:border-white/10 dark:bg-slate-950/60 dark:hover:border-rose-400/50"
+          @click="pickListingItem(item)"
+        >
+          <div class="relative aspect-[3/4] w-full overflow-hidden bg-slate-100 dark:bg-white/5">
+            <img
+              v-if="item.cover"
+              :src="item.cover"
+              :alt="item.title"
+              loading="lazy"
+              referrerpolicy="no-referrer"
+              class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+              @error="$event.target.style.display = 'none'"
+            />
+          </div>
+          <div class="p-2.5">
+            <p class="line-clamp-2 text-xs font-medium leading-5 text-slate-800 dark:text-slate-100">{{ item.title }}</p>
+            <p class="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              ID {{ item.workId }}<span v-if="item.chapterCount"> · {{ item.chapterCount }} 话</span>
+            </p>
+          </div>
+        </button>
+      </div>
+    </section>
+
+    <section
+      v-if="movie"
+      class="mt-5 rounded-2xl border border-slate-200/80 bg-white/80 p-5 shadow-sm backdrop-blur dark:border-white/10 dark:bg-slate-900/60 sm:p-6"
+    >
+      <div class="flex flex-col gap-4 sm:flex-row">
+        <div v-if="movie.cover" class="w-full shrink-0 overflow-hidden rounded-xl bg-slate-100 dark:bg-white/5 sm:w-44">
+          <img
+            :src="movie.cover"
+            :alt="movie.title"
+            referrerpolicy="no-referrer"
+            class="h-full w-full object-cover"
+            @error="$event.target.style.display = 'none'"
+          />
+        </div>
+        <div class="min-w-0 flex-1">
+          <p class="text-[11px] font-medium uppercase tracking-wider text-rose-500">视频 ID · {{ movie.movieId }}</p>
+          <h2 class="mt-2 break-words text-lg font-semibold">{{ movie.title }}</h2>
+          <p class="mt-2 text-sm text-slate-500 dark:text-slate-400">
+            完整时长 {{ movie.duration || formatSeconds(movie.totalSeconds) }} · {{ movie.segmentCount }} 个分片
+            <span v-if="movie.totalSeconds"> · 播放列表合计 {{ formatSeconds(movie.totalSeconds) }}</span>
+          </p>
+          <p class="mt-1 text-xs leading-5 text-slate-500 dark:text-slate-400">
+            页面只播放试看片段，这里解析到的是完整版播放列表；点「在线播放」可直接观看完整版（首次会自动下载入库），也可以单独下载文件。
+          </p>
+          <div class="mt-4 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              :disabled="moviePreparing"
+              class="inline-flex items-center gap-2 rounded-xl bg-rose-500 px-5 py-3 text-sm font-medium text-white transition-colors hover:bg-rose-600 disabled:opacity-60"
+              @click="handleMoviePlay"
+            >
+              <Play :size="16" />
+              {{ moviePreparing ? '正在准备…' : '在线播放' }}
+            </button>
+            <a
+              :href="movieDownloadHref"
+              class="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-medium text-white transition-colors hover:bg-slate-700 dark:bg-white dark:text-slate-900 dark:hover:bg-slate-200"
+              @click="handleMovieDownload"
+            >
+              <Download :size="16" />
+              下载完整视频
+            </a>
+          </div>
+        </div>
       </div>
     </section>
 

@@ -77,6 +77,21 @@ export function parseComicLab(url) {
   return request('/parse', { url })
 }
 
+/** 解析授权靶场视频，返回完整版播放列表信息 */
+export function parseComicLabMovie(url) {
+  return request('/movie/parse', { url })
+}
+
+/** 视频下载走 GET，由后端流式输出，避免大文件全部读入前端内存 */
+export function comicLabMovieDownloadUrl(url) {
+  return `${LAB_BASE}/movie/download?url=${encodeURIComponent(url)}`
+}
+
+/** 确保视频已入库并返回可播放位置；未入库时后端会先下载完整版 */
+export function ensureComicLabMovie(url) {
+  return get(`/movie/ensure?url=${encodeURIComponent(url)}`)
+}
+
 /** 下载所选章节；后端会重新核对目录并返回完整 ZIP */
 export async function downloadComicLabChapters(url, chapterIds) {
   const response = await fetch(`${LAB_BASE}/download`, {

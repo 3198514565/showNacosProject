@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.shownacos.common.exception.BusinessException;
 import com.shownacos.common.result.ResultCode;
+import com.shownacos.novel.media.vo.ComicLabListingItemVO;
+import com.shownacos.novel.media.vo.ComicLabMovieVO;
 import com.shownacos.novel.media.vo.ComicLabTargetVO;
 import com.shownacos.novel.media.vo.ComicLabWorkVO;
 import com.shownacos.novel.service.NovelCrawlerService;
@@ -14,6 +16,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -57,6 +60,10 @@ public class AuthorizedComicLabService {
     };
     private static final byte[] TYPE3_KEY = "2019ysapp7527".getBytes(StandardCharsets.US_ASCII);
 
+    private static final int MAX_LISTING_WORKS = 300;
+    /** 列表页未携带有效分类 id 时使用的推荐分类 */
+    private static final String DEFAULT_LISTING_CATEGORY = "58";
+
     private final NovelCrawlerService crawler;
     private final HlsComicMediaService hlsComicMediaService;
     private final ComicLabTargetService comicLabTargetService;
@@ -67,7 +74,123 @@ public class AuthorizedComicLabService {
     private int concurrency;
 
     public ComicLabWorkVO parse(String rawUrl) {
-        return loadCatalog(parsePage(rawUrl));
+        ParsedPage page = parsePage(rawUrl);
+        if (page.workId() <= 0) {
+            return loadListing(page);
+        }
+        return loadCatalog(page);
+    }
+
+    /**
+     * 解析授权靶场的视频作品。返回的播放列表是完整版 movieurl，而非前端用于试看的 movieurlSk。
+     */
+    public ComicLabMovieVO parseMovie(String rawUrl) {
+        ParsedPage page = parsePage(rawUrl);
+        if (page.workId() <= 0) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "视频地址缺少作品 id 参数");
+        }
+        JsonNode movie = loadMovieNode(page);
+        String playlist = movie.path("movieurl").asText("");
+        if (playlist.isBlank()) {
+            throw new BusinessException(ResultCode.REMOTE_ERROR, "视频接口未返回完整播放地址");
+        }
+
+        List<String> imageHosts = page.target().getImageHosts();
+        ComicLabMovieVO vo = new ComicLabMovieVO();
+        vo.setTargetId(page.target().getId());
+        vo.setMovieId(page.workId());
+        vo.setPageUrl(page.url());
+        vo.setTitle(movie.path("title").asText("视频 " + page.workId()));
+        vo.setDuration(movie.path("duration").asText(""));
+        vo.setCover(resolveCover(movie.path("imgurl").asText(""), imageHosts));
+
+        String playlistUrl = requireAllowedUrl(playlist, imageHosts);
+        vo.setPlaylistUrl(playlistUrl);
+        PlaylistStat stat = statPlaylist(playlistUrl, page, imageHosts);
+        vo.setSegmentCount(stat.segments());
+        vo.setTotalSeconds(stat.seconds());
+        return vo;
+    }
+
+    /** 流式下载完整版视频，按播放列表顺序写出解密后的 TS 分片。 */
+    public void downloadMovie(String rawUrl, OutputStream out) throws IOException {
+        ComicLabMovieVO movie = parseMovie(rawUrl);
+        ParsedPage page = parsePage(rawUrl);
+        int workers = Math.max(1, Math.min(concurrency, 6));
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        try {
+            hlsComicMediaService.writeMediaStream(out, pool, workers, movie.getPlaylistUrl(),
+                    page.url(), page.target().getImageHosts());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /** 抓取视频封面，仅允许白名单图片域名，失败时返回空数组而不阻断下载。 */
+    public byte[] fetchCover(ComicLabMovieVO movie) {
+        if (movie == null || movie.getCover() == null || movie.getCover().isBlank()) {
+            return new byte[0];
+        }
+        try {
+            ParsedPage page = parsePage(movie.getPageUrl());
+            List<String> imageHosts = page.target().getImageHosts();
+            String url = requireAllowedUrl(movie.getCover(), imageHosts);
+            NovelCrawlerService.BinaryResult binary = crawler.fetchBinary(url, page.url());
+            if (binary == null || binary.getContent() == null || binary.getContent().length == 0) {
+                return new byte[0];
+            }
+            requireAllowedUrl(binary.getFinalUrl(), imageHosts);
+            return binary.getContent().length > 5 * 1024 * 1024 ? new byte[0] : binary.getContent();
+        } catch (BusinessException e) {
+            log.debug("视频封面获取失败：{}", e.getMessage());
+            return new byte[0];
+        }
+    }
+
+    private JsonNode loadMovieNode(ParsedPage page) {        JsonNode data = fetchApi(movieApiBase(page.target().getApiBase()),
+                "/movie/data/v2/1/" + page.workId() + "/hjm.ojbk", page).path("data");
+        JsonNode movie = data.path("movie");
+        if (!movie.isObject()) {
+            throw new BusinessException(ResultCode.REMOTE_ERROR, "视频接口未返回作品信息");
+        }
+        return movie;
+    }
+
+    /** 视频接口与漫画接口共用 /jbapi 根路径，只是子模块不同。 */
+    private String movieApiBase(String apiBase) {
+        String base = apiBase == null ? "" : apiBase.replaceAll("/+$", "");
+        int index = base.lastIndexOf("/manhua");
+        return index >= 0 ? base.substring(0, index) : base;
+    }
+
+    /** 读取播放列表的分片数与总时长，用于确认拿到的是完整版而不是试看片段。 */
+    private PlaylistStat statPlaylist(String playlistUrl, ParsedPage page, List<String> imageHosts) {
+        NovelCrawlerService.BinaryResult binary = crawler.fetchBinary(playlistUrl, page.url());
+        if (binary == null || binary.getContent() == null || binary.getContent().length == 0) {
+            throw new BusinessException(ResultCode.REMOTE_ERROR, "视频播放列表内容为空");
+        }
+        requireAllowedUrl(binary.getFinalUrl(), imageHosts);
+        String text = new String(binary.getContent(), StandardCharsets.UTF_8);
+        int segments = 0;
+        double seconds = 0;
+        for (String line : text.split("\\R")) {
+            String trimmed = line.trim();
+            if (!trimmed.startsWith("#EXTINF:")) {
+                continue;
+            }
+            segments++;
+            String value = trimmed.substring("#EXTINF:".length());
+            int comma = value.indexOf(',');
+            if (comma >= 0) {
+                value = value.substring(0, comma);
+            }
+            try {
+                seconds += Double.parseDouble(value.trim());
+            } catch (NumberFormatException ignored) {
+                // 时长解析失败不影响分片计数
+            }
+        }
+        return new PlaylistStat(segments, seconds);
     }
 
     /**
@@ -75,6 +198,10 @@ public class AuthorizedComicLabService {
      */
     public DownloadArchive createArchive(String rawUrl, List<Long> chapterIds) {
         ParsedPage page = parsePage(rawUrl);
+        if (page.workId() <= 0) {
+            throw new BusinessException(ResultCode.PARAM_ERROR,
+                    "当前地址是作品列表页，请先选择具体作品后再下载");
+        }
         Set<Long> selectedIds = new LinkedHashSet<>();
         if (chapterIds != null) {
             chapterIds.stream().filter(id -> id != null && id > 0).forEach(selectedIds::add);
@@ -216,8 +343,12 @@ public class AuthorizedComicLabService {
     }
 
     private JsonNode fetchApi(String path, ParsedPage page) {
-        String apiHost = URI.create(page.target().getApiBase()).getHost();
-        String url = requireAllowedUrl(page.target().getApiBase() + path, apiHost);
+        return fetchApi(page.target().getApiBase(), path, page);
+    }
+
+    private JsonNode fetchApi(String apiBase, String path, ParsedPage page) {
+        String apiHost = URI.create(apiBase).getHost();
+        String url = requireAllowedUrl(apiBase + path, apiHost);
         NovelCrawlerService.BinaryResult binary = crawler.fetchBinary(url, page.url());
         requireAllowedUrl(binary.getFinalUrl(), apiHost);
         if (binary.getContent() == null || binary.getContent().length == 0) {
@@ -423,24 +554,145 @@ public class AuthorizedComicLabService {
                     "该地址不在授权靶场白名单中，请先在「靶场设置」里添加作品示例地址");
         }
 
-        String idValue = null;
-        String query = uri.getRawQuery();
-        if (query != null) {
-            for (String pair : query.split("&")) {
-                int separator = pair.indexOf('=');
-                String key = decodeQuery(separator >= 0 ? pair.substring(0, separator) : pair);
-                if ("id".equals(key)) {
-                    if (idValue != null) {
-                        throw new BusinessException(ResultCode.PARAM_ERROR, "作品地址包含重复 id 参数");
-                    }
-                    idValue = decodeQuery(separator >= 0 ? pair.substring(separator + 1) : "");
+        // 优先读标准查询串；新版 UI 会把查询串挂在 hash 后（如 detail.html#?id=123），一并兼容
+        String idValue = extractId(uri.getRawQuery());
+        if (idValue == null) {
+            idValue = extractId(uri.getRawFragment());
+        }
+        if (idValue == null) {
+            // 没有作品 id 时按列表页处理，例如首页 /h5/?cid=26，交由 loadListing 拉取作品清单
+            return new ParsedPage(0L, uri.toString(), target);
+        }
+        if (!idValue.matches("\\d{1,9}")) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "作品地址的 id 参数必须是 1-9 位数字");
+        }
+        return new ParsedPage(Long.parseLong(idValue), uri.toString(), target);
+    }
+
+    /**
+     * 读取列表页/首页的作品清单。分类 id 优先取地址里的 cid，失效时回退到推荐分类。
+     */
+    private ComicLabWorkVO loadListing(ParsedPage page) {
+        URI uri = parseExternalUri(page.url());
+        String cid = extractQueryValue(uri.getRawQuery(), "cid");
+        List<String> candidates = new ArrayList<>();
+        if (cid != null && cid.matches("\\d{1,4}")) {
+            candidates.add(cid);
+        }
+        if (!candidates.contains(DEFAULT_LISTING_CATEGORY)) {
+            candidates.add(DEFAULT_LISTING_CATEGORY);
+        }
+
+        JsonNode groups = null;
+        for (String candidate : candidates) {
+            try {
+                JsonNode data = fetchApi("/fengleidata/" + candidate + "/hjm.ojbk", page).path("data");
+                if (data.isArray() && data.size() > 0) {
+                    groups = data;
+                    break;
+                }
+            } catch (BusinessException e) {
+                log.debug("列表分类 {} 不可用，尝试下一个分类：{}", candidate, e.getMessage());
+            }
+        }
+        if (groups == null) {
+            throw new BusinessException(ResultCode.REMOTE_ERROR, "靶场列表接口未返回作品数据");
+        }
+
+        String origin = uri.getScheme() + "://" + uri.getHost()
+                + (uri.getPort() == -1 ? "" : ":" + uri.getPort());
+        List<ComicLabListingItemVO> items = new ArrayList<>();
+        Set<Long> seen = new LinkedHashSet<>();
+        outer:
+        for (JsonNode group : groups) {
+            JsonNode list = group.path("list");
+            if (!list.isArray()) {
+                continue;
+            }
+            for (JsonNode node : list) {
+                long workId = node.path("id").asLong(0);
+                if (workId <= 0 || !seen.add(workId)) {
+                    continue;
+                }
+                ComicLabListingItemVO item = new ComicLabListingItemVO();
+                item.setWorkId(workId);
+                item.setTitle(node.path("title").asText("作品 " + workId));
+                item.setChapterCount(node.path("zhangjieNum").asInt(0));
+                item.setPageUrl(origin + "/h5/pages/comic/comic-detail.html?id=" + workId);
+                item.setCover(resolveCover(node.path("imgurl").asText(""), page.target().getImageHosts()));
+                items.add(item);
+                if (items.size() >= MAX_LISTING_WORKS) {
+                    break outer;
                 }
             }
         }
-        if (idValue == null || !idValue.matches("\\d{1,9}")) {
-            throw new BusinessException(ResultCode.PARAM_ERROR, "作品地址缺少有效数字 id 参数");
+        if (items.isEmpty()) {
+            throw new BusinessException(ResultCode.NOT_FOUND, "列表页没有可解析的作品");
         }
-        return new ParsedPage(Long.parseLong(idValue), uri.toString(), target);
+
+        ComicLabWorkVO result = new ComicLabWorkVO();
+        result.setTargetId(page.target().getId());
+        result.setWorkId(0L);
+        result.setPageUrl(page.url());
+        result.setTitle("作品列表（" + items.size() + " 部）");
+        result.setChapterCount(0);
+        result.setVipCount(0);
+        result.setListing(items);
+        return result;
+    }
+
+    /** 封面只在白名单图片域名下返回，避免把任意地址透传给前端。 */
+    private String resolveCover(String rawUrl, List<String> imageHosts) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            return "";
+        }
+        try {
+            return requireAllowedUrl(rawUrl, imageHosts);
+        } catch (BusinessException e) {
+            return "";
+        }
+    }
+
+    /** 读取查询串中的单个参数，取不到返回 null。 */
+    private String extractQueryValue(String query, String name) {
+        if (query == null || query.isEmpty()) {
+            return null;
+        }
+        for (String pair : query.split("&")) {
+            int separator = pair.indexOf('=');
+            String key = decodeQuery(separator >= 0 ? pair.substring(0, separator) : pair);
+            if (name.equals(key)) {
+                return decodeQuery(separator >= 0 ? pair.substring(separator + 1) : "");
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 从查询串中提取数字 id，出现重复 id 参数视为非法。
+     * 兼容 hash 片段形式：fragment 可能形如 "?id=123" 或 "/detail?id=123"。
+     */
+    private String extractId(String query) {
+        if (query == null || query.isEmpty()) {
+            return null;
+        }
+        String normalized = query;
+        int questionIndex = normalized.indexOf('?');
+        if (questionIndex >= 0) {
+            normalized = normalized.substring(questionIndex + 1);
+        }
+        String idValue = null;
+        for (String pair : normalized.split("&")) {
+            int separator = pair.indexOf('=');
+            String key = decodeQuery(separator >= 0 ? pair.substring(0, separator) : pair);
+            if ("id".equals(key)) {
+                if (idValue != null) {
+                    throw new BusinessException(ResultCode.PARAM_ERROR, "作品地址包含重复 id 参数");
+                }
+                idValue = decodeQuery(separator >= 0 ? pair.substring(separator + 1) : "");
+            }
+        }
+        return idValue;
     }
 
     private String requireAllowedUrl(String rawUrl, String expectedHost) {
@@ -503,6 +755,9 @@ public class AuthorizedComicLabService {
     }
 
     private record ChapterContent(long id, String title, int chapterType, int imageType, List<String> imageUrls) {
+    }
+
+    private record PlaylistStat(int segments, double seconds) {
     }
 
     private record DecodedImage(int index, byte[] bytes, String extension) {

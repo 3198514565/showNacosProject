@@ -11,6 +11,7 @@ import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.math.BigInteger;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -72,24 +73,8 @@ public class HlsComicMediaService {
             String currentEntryName = playlistEntryName(entryName, playlistIndex);
             zip.putNextEntry(new ZipEntry(currentEntryName));
             try {
-                for (int start = 0; start < segments.size(); start += concurrency) {
-                    int end = Math.min(start + concurrency, segments.size());
-                    List<Future<byte[]>> futures = new ArrayList<>(end - start);
-                    for (int i = start; i < end; i++) {
-                        Segment segment = segments.get(i);
-                        int segmentIndex = i;
-                        futures.add(pool.submit(() -> downloadSegment(
-                                segment, segmentIndex, pageUrl, allowedHosts, keyCache)));
-                    }
-
-                    // 始终按批次内索引获取结果，完成先后不会影响 TS 文件顺序。
-                    for (int i = 0; i < futures.size(); i++) {
-                        byte[] plaintext = awaitSegment(futures.get(i));
-                        zip.write(plaintext);
-                        totalPlaintextBytes += plaintext.length;
-                        futures.set(i, null);
-                    }
-                }
+                totalPlaintextBytes += writeSegments(zip, pool, concurrency, segments,
+                        pageUrl, allowedHosts, keyCache);
             } finally {
                 zip.closeEntry();
             }
@@ -98,6 +83,51 @@ public class HlsComicMediaService {
 
         log.info("有声漫 HLS 下载完成：entryName={}，播放列表数={}，分片数={}，明文字节数={}",
                 entryName, playlistUrls.size(), totalSegments, totalPlaintextBytes);
+    }
+
+    /**
+     * 流式下载单个 HLS 播放列表并顺序写出解密后的分片，供大体积视频直接写入响应流。
+     * 调用方负责关闭输出流与线程池。
+     */
+    public long writeMediaStream(OutputStream out, ExecutorService pool, int workers, String playlistUrl,
+                                 String pageUrl, List<String> allowedHosts) throws IOException {
+        List<Segment> segments = new ArrayList<>();
+        loadPlaylist(playlistUrl, pageUrl, allowedHosts, segments);
+        if (segments.size() > MAX_SEGMENTS) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "HLS 总分片数不能超过 " + MAX_SEGMENTS);
+        }
+        int concurrency = Math.max(1, Math.min(workers, MAX_WORKERS));
+        Map<String, byte[]> keyCache = new ConcurrentHashMap<>();
+        long written = writeSegments(out, pool, concurrency, segments, pageUrl, allowedHosts, keyCache);
+        log.info("视频 HLS 流式下载完成：playlist={}，分片数={}，明文字节数={}",
+                playlistUrl, segments.size(), written);
+        return written;
+    }
+
+    /** 按原始顺序分批并发下载，并按索引顺序写出，返回值是写出的明文字节数。 */
+    private long writeSegments(OutputStream out, ExecutorService pool, int concurrency,
+                               List<Segment> segments, String pageUrl, List<String> allowedHosts,
+                               Map<String, byte[]> keyCache) throws IOException {
+        long written = 0L;
+        for (int start = 0; start < segments.size(); start += concurrency) {
+            int end = Math.min(start + concurrency, segments.size());
+            List<Future<byte[]>> futures = new ArrayList<>(end - start);
+            for (int i = start; i < end; i++) {
+                Segment segment = segments.get(i);
+                int segmentIndex = i;
+                futures.add(pool.submit(() -> downloadSegment(
+                        segment, segmentIndex, pageUrl, allowedHosts, keyCache)));
+            }
+
+            // 始终按批次内索引获取结果，完成先后不会影响 TS 字节顺序。
+            for (int i = 0; i < futures.size(); i++) {
+                byte[] plaintext = awaitSegment(futures.get(i));
+                out.write(plaintext);
+                written += plaintext.length;
+                futures.set(i, null);
+            }
+        }
+        return written;
     }
 
     private String playlistEntryName(String entryName, int playlistIndex) {

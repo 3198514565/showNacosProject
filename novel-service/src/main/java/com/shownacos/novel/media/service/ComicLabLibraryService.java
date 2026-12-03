@@ -5,6 +5,7 @@ import com.shownacos.common.exception.BusinessException;
 import com.shownacos.common.result.ResultCode;
 import com.shownacos.novel.media.vo.ComicLabBookVO;
 import com.shownacos.novel.media.vo.ComicLabLibraryPageVO;
+import com.shownacos.novel.media.vo.ComicLabMovieVO;
 import com.shownacos.novel.media.vo.ComicLabWorkVO;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -36,6 +37,8 @@ import java.util.zip.ZipInputStream;
 public class ComicLabLibraryService {
 
     private static final String MANIFEST = "manifest.json";
+    /** 视频封面单独存为 000.jpg，不参与章节阅读顺序 */
+    private static final String MEDIA_COVER = "000.jpg";
     private static final Pattern IMAGE_NAME = Pattern.compile("\\d+\\.(?:jpg|jpeg|png|gif|webp)");
     private static final Pattern MEDIA_NAME = Pattern.compile("\\d+\\.(?:jpg|jpeg|png|gif|webp|ts)");
     private static final Pattern ZIP_ENTRY = Pattern.compile(
@@ -118,6 +121,67 @@ public class ComicLabLibraryService {
         }
     }
 
+    /**
+     * 视频下载完成后入库：整段视频作为单章节保存，并写入封面，供漫画库在线播放。
+     */
+    public synchronized Path saveMovie(ComicLabMovieVO movie, Path tsFile, byte[] cover) {
+        long workId = movie.getMovieId();
+        Path workDir = workDir(movie.getTargetId(), workId);
+        Path chapterDir = workDir.resolve("chapter-" + workId);
+        try {
+            Files.createDirectories(chapterDir);
+            Path target = chapterDir.resolve("001.ts");
+            moveFile(tsFile, target);
+            if (cover != null && cover.length > 0) {
+                Files.write(chapterDir.resolve(MEDIA_COVER), cover);
+            }
+
+            ComicLabBookVO.Chapter chapter = new ComicLabBookVO.Chapter();
+            chapter.setId(workId);
+            chapter.setTitle(movie.getDuration() == null || movie.getDuration().isBlank()
+                    ? "完整视频" : "完整视频 · " + movie.getDuration());
+            chapter.setSort(0);
+            chapter.setType(2);
+            chapter.setPrice(0);
+            chapter.setVip(false);
+            chapter.setImages(List.of("001.ts"));
+            chapter.setImageCount(1);
+
+            ComicLabBookVO book = new ComicLabBookVO();
+            book.setTargetId(movie.getTargetId());
+            book.setWorkId(workId);
+            book.setTitle(movie.getTitle());
+            book.setPageUrl(movie.getPageUrl());
+            book.setChapters(List.of(chapter));
+            book.setChapterCount(1);
+            book.setImageCount(1);
+            book.setUpdatedAt(System.currentTimeMillis());
+            writeManifest(workDir, book);
+            log.info("视频已入库：targetId={}，workId={}，文件={}", movie.getTargetId(), workId, target);
+            return target;
+        } catch (IOException e) {
+            throw new BusinessException(ResultCode.SYSTEM_ERROR, "视频入库失败：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 查找已入库的视频文件，未入库时返回 null。
+     */
+    public synchronized Path findMovieFile(String targetId, long workId) {
+        Path file = workDir(targetId, workId).resolve("chapter-" + workId).resolve("001.ts");
+        return Files.isRegularFile(file) ? file : null;
+    }
+
+    /** 系统临时目录与媒体库可能不在同一磁盘，移动失败时退化为复制。 */
+    private void moveFile(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING);
+            Files.deleteIfExists(source);
+        }
+    }
+
     public synchronized ComicLabLibraryPageVO list(int requestedPage, int requestedSize) {
         int size = Math.max(1, Math.min(requestedSize, 12));
         List<ComicLabBookVO> books = new ArrayList<>();
@@ -164,7 +228,12 @@ public class ComicLabLibraryService {
             summary.setUpdatedAt(book.getUpdatedAt());
             if (!book.getChapters().isEmpty()) {
                 ComicLabBookVO.Chapter first = book.getChapters().get(0);
-                if (!first.getImages().isEmpty() && IMAGE_NAME.matcher(first.getImages().get(0)).matches()) {
+                Path mediaCover = workDir(book.getTargetId(), book.getWorkId())
+                        .resolve("chapter-" + first.getId()).resolve(MEDIA_COVER);
+                if (Files.isRegularFile(mediaCover)) {
+                    summary.setCoverUrl(imageUrl(book.getTargetId(), book.getWorkId(),
+                            first.getId(), MEDIA_COVER));
+                } else if (!first.getImages().isEmpty() && IMAGE_NAME.matcher(first.getImages().get(0)).matches()) {
                     summary.setCoverUrl(imageUrl(book.getTargetId(), book.getWorkId(),
                             first.getId(), first.getImages().get(0)));
                 }
