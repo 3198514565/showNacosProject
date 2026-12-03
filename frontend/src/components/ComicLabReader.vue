@@ -35,6 +35,12 @@ const currentImageUrl = computed(() => currentImage.value ? imageUrl(currentImag
 const isVideoChapter = computed(() => images.value.some((filename) => isVideo(filename)))
 
 function isVideo(filename) {
+  const name = String(filename || '').toLowerCase()
+  return name.endsWith('.ts') || name.endsWith('.mp4')
+}
+
+/** 只有裸 TS 才需要 mpegts.js 转封装；MP4 走原生播放器，进度条可任意拖动。 */
+function isTsFile(filename) {
   return String(filename || '').toLowerCase().endsWith('.ts')
 }
 
@@ -274,11 +280,19 @@ onUnmounted(() => {
           <div v-if="mode === 'scroll'" class="mx-auto max-w-4xl bg-black shadow-2xl">
             <template v-for="(filename, index) in images" :key="filename">
               <video
-                v-if="isVideo(filename)"
+                v-if="isVideo(filename) && isTsFile(filename)"
                 v-mpegts="imageUrl(filename)"
                 controls
                 playsinline
                 crossorigin="anonymous"
+                preload="metadata"
+                class="block max-h-[calc(100vh-10rem)] w-full bg-black"
+              />
+              <video
+                v-else-if="isVideo(filename)"
+                :src="imageUrl(filename)"
+                controls
+                playsinline
                 preload="metadata"
                 class="block max-h-[calc(100vh-10rem)] w-full bg-black"
               />
@@ -297,12 +311,21 @@ onUnmounted(() => {
 
           <div v-else class="flex min-h-full items-center justify-center p-3 sm:p-5">
             <video
-              v-if="isVideo(currentImage)"
+              v-if="isVideo(currentImage) && isTsFile(currentImage)"
               :key="`${chapterId}-${pageIndex}`"
               v-mpegts="currentImageUrl"
               controls
               playsinline
               crossorigin="anonymous"
+              preload="metadata"
+              class="max-h-[calc(100vh-13rem)] w-full bg-black shadow-2xl"
+            />
+            <video
+              v-else-if="isVideo(currentImage)"
+              :key="`${chapterId}-${pageIndex}`"
+              :src="currentImageUrl"
+              controls
+              playsinline
               preload="metadata"
               class="max-h-[calc(100vh-13rem)] w-full bg-black shadow-2xl"
             />

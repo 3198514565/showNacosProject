@@ -8,10 +8,12 @@ import com.shownacos.novel.media.vo.ComicLabLibraryPageVO;
 import com.shownacos.novel.media.vo.ComicLabMovieVO;
 import com.shownacos.novel.media.vo.ComicLabWorkVO;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,8 +23,10 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -40,22 +44,32 @@ public class ComicLabLibraryService {
     /** 视频封面单独存为 000.jpg，不参与章节阅读顺序 */
     private static final String MEDIA_COVER = "000.jpg";
     private static final Pattern IMAGE_NAME = Pattern.compile("\\d+\\.(?:jpg|jpeg|png|gif|webp)");
-    private static final Pattern MEDIA_NAME = Pattern.compile("\\d+\\.(?:jpg|jpeg|png|gif|webp|ts)");
+    private static final Pattern MEDIA_NAME = Pattern.compile("\\d+\\.(?:jpg|jpeg|png|gif|webp|ts|mp4)");
     private static final Pattern ZIP_ENTRY = Pattern.compile(
-            "chapter-(\\d+)/(\\d+\\.(?:jpg|jpeg|png|gif|webp|ts))");
+            "chapter-(\\d+)/(\\d+\\.(?:jpg|jpeg|png|gif|webp|ts|mp4))");
+
+    /** 本机兜底的 ffmpeg 安装位置：配置项与 PATH 都找不到时才用它。 */
+    private static final String[] FFMPEG_CANDIDATES = {
+            "D:\\WeGameApps\\英雄联盟\\Cross\\icreate\\recorder-release\\ffmpeg.exe",
+            "C:\\ffmpeg\\bin\\ffmpeg.exe",
+    };
 
     private final Path root;
     private final ObjectMapper objectMapper;
+    private final String ffmpeg;
 
-    public ComicLabLibraryService(MediaLibraryService mediaLibraryService, ObjectMapper objectMapper) {
+    public ComicLabLibraryService(MediaLibraryService mediaLibraryService, ObjectMapper objectMapper,
+                                  @Value("${novel.media.ffmpeg:}") String configuredFfmpeg) {
         this.objectMapper = objectMapper;
         this.root = mediaLibraryService.getRoot().resolve("comic-lab").toAbsolutePath().normalize();
+        this.ffmpeg = resolveFfmpeg(configuredFfmpeg);
         try {
             Files.createDirectories(root);
         } catch (IOException e) {
             throw new IllegalStateException("创建漫画库目录失败：" + root, e);
         }
         log.info("授权靶场漫画库目录：{}", root);
+        log.info("视频转封装 ffmpeg：{}", ffmpeg);
     }
 
     /**
@@ -136,6 +150,10 @@ public class ComicLabLibraryService {
                 Files.write(chapterDir.resolve(MEDIA_COVER), cover);
             }
 
+            // 顺手转封装出 MP4：MP4 有关键帧索引，浏览器原生播放器才能拖动进度条；
+            // 转封装失败不影响入库，阅读器会回退到 TS + mpegts.js 播放。
+            Path mp4 = ensureMp4(target);
+
             ComicLabBookVO.Chapter chapter = new ComicLabBookVO.Chapter();
             chapter.setId(workId);
             chapter.setTitle(movie.getDuration() == null || movie.getDuration().isBlank()
@@ -144,7 +162,7 @@ public class ComicLabLibraryService {
             chapter.setType(2);
             chapter.setPrice(0);
             chapter.setVip(false);
-            chapter.setImages(List.of("001.ts"));
+            chapter.setImages(List.of(mp4 == null ? "001.ts" : "001.mp4"));
             chapter.setImageCount(1);
 
             ComicLabBookVO book = new ComicLabBookVO();
@@ -170,6 +188,108 @@ public class ComicLabLibraryService {
     public synchronized Path findMovieFile(String targetId, long workId) {
         Path file = workDir(targetId, workId).resolve("chapter-" + workId).resolve("001.ts");
         return Files.isRegularFile(file) ? file : null;
+    }
+
+    /** ffmpeg 路径：优先取配置 novel.media.ffmpeg，其次已知安装位置，最后按 PATH 解析。 */
+    private static String resolveFfmpeg(String configured) {
+        if (configured != null && !configured.isBlank()) {
+            return configured.trim();
+        }
+        for (String candidate : FFMPEG_CANDIDATES) {
+            if (Files.isRegularFile(Path.of(candidate))) {
+                return candidate;
+            }
+        }
+        return "ffmpeg";
+    }
+
+    /** 清单里既可能是老的 TS，也可能是转封装后的 MP4，两者都算视频章节。 */
+    private static boolean isVideoFilename(String filename) {
+        String name = filename == null ? "" : filename.toLowerCase(Locale.ROOT);
+        return name.endsWith(".ts") || name.endsWith(".mp4");
+    }
+
+    /**
+     * 把 TS 转封装成 MP4（只改封装、不重编码）。MP4 自带关键帧索引，浏览器原生播放器才能自由拖动进度条；
+     * 裸 TS 没有索引，mpegts.js 只能按顺序播放已缓冲的区间，进度条只能拖到缓冲末尾。
+     * 返回 null 表示转封装失败，调用方回退 TS 播放。
+     */
+    private Path ensureMp4(Path tsFile) {
+        if (ffmpeg == null || !Files.isRegularFile(tsFile)) {
+            return null;
+        }
+        Path mp4 = tsFile.resolveSibling(tsFile.getFileName().toString().replaceAll("(?i)\\.ts$", ".mp4"));
+        Path temp = tsFile.resolveSibling("." + UUID.randomUUID() + ".mp4");
+        Path logFile = tsFile.resolveSibling("." + UUID.randomUUID() + ".log");
+        try {
+            // TS 被重新下载过（时间戳比 MP4 新）时需要重新转封装，避免播到旧版本
+            if (Files.isRegularFile(mp4) && Files.size(mp4) > 0
+                    && Files.getLastModifiedTime(mp4).compareTo(Files.getLastModifiedTime(tsFile)) >= 0) {
+                return mp4;
+            }
+            Process process = new ProcessBuilder(ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", tsFile.toString(), "-c", "copy", "-f", "mp4",
+                    "-movflags", "+faststart", temp.toString())
+                    .redirectErrorStream(true)
+                    .redirectOutput(logFile.toFile())
+                    .start();
+            if (!process.waitFor(10, TimeUnit.MINUTES)) {
+                process.destroyForcibly();
+                log.warn("视频转封装超时，回退 TS 播放：{}", tsFile);
+                return null;
+            }
+            if (process.exitValue() != 0 || !Files.isRegularFile(temp) || Files.size(temp) == 0) {
+                log.warn("视频转封装失败，回退 TS 播放：{}，原因：{}", tsFile, readTail(logFile));
+                return null;
+            }
+            moveFile(temp, mp4);
+            log.info("视频已转封装为 MP4：{}（{} MB）", mp4, Files.size(mp4) / (1024 * 1024));
+            return mp4;
+        } catch (IOException e) {
+            log.warn("视频转封装失败，回退 TS 播放：{}，原因：{}", tsFile, e.getMessage());
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("视频转封装被中断，回退 TS 播放：{}", tsFile);
+            return null;
+        } finally {
+            deleteQuietly(temp);
+            deleteQuietly(logFile);
+        }
+    }
+
+    /** 章节内仍是 TS 的分段逐个转封装；一个都没变时返回原列表引用，避免无谓地重写清单。 */
+    private List<String> ensureMp4Chapter(Path chapterDir, List<String> images) {
+        List<String> resolved = new ArrayList<>(images);
+        boolean changed = false;
+        for (int i = 0; i < resolved.size(); i++) {
+            if (!resolved.get(i).toLowerCase(Locale.ROOT).endsWith(".ts")) {
+                continue;
+            }
+            Path mp4 = ensureMp4(chapterDir.resolve(resolved.get(i)));
+            if (mp4 != null) {
+                resolved.set(i, mp4.getFileName().toString());
+                changed = true;
+            }
+        }
+        return changed ? resolved : images;
+    }
+
+    private String readTail(Path file) {
+        try {
+            String text = Files.readString(file, StandardCharsets.UTF_8).trim();
+            return text.length() > 1000 ? text.substring(text.length() - 1000) : text;
+        } catch (IOException e) {
+            return e.getMessage();
+        }
+    }
+
+    private void deleteQuietly(Path path) {
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException e) {
+            log.warn("清理转封装临时文件失败：{}，原因：{}", path, e.getMessage());
+        }
     }
 
     /** 系统临时目录与媒体库可能不在同一磁盘，移动失败时退化为复制。 */
@@ -224,7 +344,7 @@ public class ComicLabLibraryService {
             summary.setChapterCount(book.getChapterCount());
             summary.setImageCount(book.getImageCount());
             summary.setHasVideo(book.getChapters().stream().anyMatch(chapter ->
-                    chapter.getImages().stream().anyMatch(filename -> filename.endsWith(".ts"))));
+                    chapter.getImages().stream().anyMatch(ComicLabLibraryService::isVideoFilename)));
             summary.setUpdatedAt(book.getUpdatedAt());
             if (!book.getChapters().isEmpty()) {
                 ComicLabBookVO.Chapter first = book.getChapters().get(0);
@@ -245,12 +365,28 @@ public class ComicLabLibraryService {
 
     public synchronized ComicLabBookVO getBook(String targetId, long workId) {
         try {
-            ComicLabBookVO book = readManifest(workDir(targetId, workId));
+            Path dir = workDir(targetId, workId);
+            ComicLabBookVO book = readManifest(dir);
             if (book == null) {
                 throw new BusinessException(ResultCode.NOT_FOUND, "这本漫画尚未下载到漫画库");
             }
+            boolean migrated = false;
             for (ComicLabBookVO.Chapter chapter : book.getChapters()) {
+                if (chapter.getImages() == null || chapter.getImages().isEmpty()) {
+                    continue;
+                }
                 chapter.getImages().sort(Comparator.comparingInt(this::imageIndex));
+                // 旧清单里记的是 001.ts，首次打开时转封装成 001.mp4 并回写清单，之后直接命中
+                List<String> playable = ensureMp4Chapter(
+                        dir.resolve("chapter-" + chapter.getId()), chapter.getImages());
+                if (playable != chapter.getImages()) {
+                    chapter.setImages(playable);
+                    chapter.setImageCount(playable.size());
+                    migrated = true;
+                }
+            }
+            if (migrated) {
+                writeManifest(dir, book);
             }
             return book;
         } catch (IOException e) {

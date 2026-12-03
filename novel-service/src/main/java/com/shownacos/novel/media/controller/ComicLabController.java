@@ -261,6 +261,9 @@ public class ComicLabController {
         if (name.endsWith(".ts")) {
             return MediaType.parseMediaType("video/mp2t");
         }
+        if (name.endsWith(".mp4")) {
+            return MediaType.parseMediaType("video/mp4");
+        }
         if (name.endsWith(".png")) {
             return MediaType.IMAGE_PNG;
         }
