@@ -82,6 +82,11 @@ export function parseComicLabMovie(url) {
   return request('/movie/parse', { url })
 }
 
+/** 内嵌播放：返回可直接用 iframe 加载的官方播放页地址 */
+export function buildComicLabEmbed(url) {
+  return request('/embed', { url })
+}
+
 /** 视频下载走 GET，由后端流式输出，避免大文件全部读入前端内存 */
 export function comicLabMovieDownloadUrl(url) {
   return `${LAB_BASE}/movie/download?url=${encodeURIComponent(url)}`

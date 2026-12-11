@@ -10,6 +10,7 @@ import com.shownacos.novel.media.service.AuthorizedComicLabService;
 import com.shownacos.novel.media.service.ComicLabLibraryService;
 import com.shownacos.novel.media.service.ComicLabTargetService;
 import com.shownacos.novel.media.vo.ComicLabBookVO;
+import com.shownacos.novel.media.vo.ComicLabEmbedVO;
 import com.shownacos.novel.media.vo.ComicLabLibraryPageVO;
 import com.shownacos.novel.media.vo.ComicLabMoviePlayVO;
 import com.shownacos.novel.media.vo.ComicLabMovieVO;
@@ -21,12 +22,9 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpRange;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -36,7 +34,6 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -84,6 +81,12 @@ public class ComicLabController {
     @PostMapping("/parse")
     public Result<ComicLabWorkVO> parse(@Valid @RequestBody MediaUrlRequest request) {
         return Result.success(comicLabService.parse(request.getUrl()));
+    }
+
+    @Operation(summary = "内嵌播放", description = "带验证墙或依赖登录态的视频站，返回可直接内嵌加载的官方播放页地址")
+    @PostMapping("/embed")
+    public Result<ComicLabEmbedVO> embed(@Valid @RequestBody MediaUrlRequest request) {
+        return Result.success(comicLabService.buildEmbed(request.getUrl()));
     }
 
     @Operation(summary = "解析授权靶场视频", description = "返回完整版播放列表，绕过前端仅播放试看片段的限制")
@@ -208,21 +211,24 @@ public class ComicLabController {
      */
     @Operation(summary = "读取漫画媒体", description = "按清单顺序读取已下载图片或解密合并后的 TS 媒体，视频支持 Range 拖动")
     @GetMapping("/library/{targetId}/works/{workId}/chapters/{chapterId}/images/{filename:.+}")
-    public ResponseEntity<?> image(@PathVariable String targetId,
-                                   @PathVariable long workId,
-                                   @PathVariable long chapterId,
-                                   @PathVariable String filename,
-                                   @RequestHeader(value = HttpHeaders.RANGE, required = false) String rangeHeader)
-            throws IOException {
+    public void image(@PathVariable String targetId,
+                      @PathVariable long workId,
+                      @PathVariable long chapterId,
+                      @PathVariable String filename,
+                      @RequestHeader(value = HttpHeaders.RANGE, required = false) String rangeHeader,
+                      HttpServletResponse response) throws IOException {
         Path path = comicLabLibraryService.resolveImage(targetId, workId, chapterId, filename);
         long size = Files.size(path);
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(contentTypeOf(filename));
-        headers.set(HttpHeaders.ACCEPT_RANGES, "bytes");
-        headers.set(HttpHeaders.CACHE_CONTROL, "public, max-age=86400");
-        headers.set(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + filename + "\"");
-        headers.setETag("\"" + size + "-" + Files.getLastModifiedTime(path).toMillis() + "\"");
+        // 直接写响应流，不经过 HttpMessageConverter：项目的 converter 列表不含
+        // ResourceRegion/StreamingResponseBody，包在 ResponseEntity 里返回会被抛
+        // HttpMessageNotWritableException，随后全局异常处理把 JSON 写进 206 响应，
+        // 浏览器把这段 JSON 当视频解码，报 MEDIA_ELEMENT_ERROR: Format error。
+        response.setContentType(contentTypeOf(filename).toString());
+        response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "public, max-age=86400");
+        response.setHeader(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + filename + "\"");
+        response.setHeader(HttpHeaders.ETAG, "\"" + size + "-" + Files.getLastModifiedTime(path).toMillis() + "\"");
 
         List<HttpRange> ranges;
         try {
@@ -233,8 +239,11 @@ public class ComicLabController {
         }
 
         if (ranges.isEmpty()) {
-            headers.setContentLength(size);
-            return new ResponseEntity<>(new FileSystemResource(path), headers, HttpStatus.OK);
+            response.setStatus(HttpServletResponse.SC_OK);
+            response.setContentLengthLong(size);
+            Files.copy(path, response.getOutputStream());
+            response.getOutputStream().flush();
+            return;
         }
 
         // 只取第一段：播放器拖动时发的都是单段 Range，多段响应没有实际收益
@@ -242,40 +251,20 @@ public class ComicLabController {
         long start = range.getRangeStart(size);
         long end = range.getRangeEnd(size);
         if (start >= size || start > end) {
-            headers.set(HttpHeaders.CONTENT_RANGE, "bytes */" + size);
-            headers.setContentLength(0);
-            return new ResponseEntity<>(null, headers, HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
+            response.setStatus(HttpServletResponse.SC_REQUESTED_RANGE_NOT_SATISFIABLE);
+            response.setHeader(HttpHeaders.CONTENT_RANGE, "bytes */" + size);
+            response.setContentLength(0);
+            return;
         }
 
         long length = end - start + 1;
-        headers.set(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + size);
-        headers.setContentLength(length);
-
-        long position = start;
-        StreamingResponseBody body = out -> writeRange(path, position, length, out);
-        return new ResponseEntity<>(body, headers, HttpStatus.PARTIAL_CONTENT);
+        response.setStatus(HttpServletResponse.SC_PARTIAL_CONTENT);
+        response.setHeader(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + size);
+        response.setContentLengthLong(length);
+        writeRange(path, start, length, response.getOutputStream());
     }
 
-    private MediaType contentTypeOf(String filename) {
-        String name = filename.toLowerCase();
-        if (name.endsWith(".ts")) {
-            return MediaType.parseMediaType("video/mp2t");
-        }
-        if (name.endsWith(".mp4")) {
-            return MediaType.parseMediaType("video/mp4");
-        }
-        if (name.endsWith(".png")) {
-            return MediaType.IMAGE_PNG;
-        }
-        if (name.endsWith(".gif")) {
-            return MediaType.IMAGE_GIF;
-        }
-        if (name.endsWith(".webp")) {
-            return MediaType.parseMediaType("image/webp");
-        }
-        return MediaType.IMAGE_JPEG;
-    }
-
+    /** 用 FileChannel 定位后分块写出，避免把几百 MB 的视频整个读进内存。 */
     private void writeRange(Path path, long start, long length, OutputStream out) throws IOException {
         try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
             channel.position(start);
@@ -294,4 +283,28 @@ public class ComicLabController {
             out.flush();
         }
     }
+
+    private MediaType contentTypeOf(String filename) {
+        String name = filename.toLowerCase();
+        if (name.endsWith(".txt")) {
+            return MediaType.parseMediaType("text/plain;charset=UTF-8");
+        }
+        if (name.endsWith(".ts")) {
+            return MediaType.parseMediaType("video/mp2t");
+        }
+        if (name.endsWith(".mp4")) {
+            return MediaType.parseMediaType("video/mp4");
+        }
+        if (name.endsWith(".png")) {
+            return MediaType.IMAGE_PNG;
+        }
+        if (name.endsWith(".gif")) {
+            return MediaType.IMAGE_GIF;
+        }
+        if (name.endsWith(".webp")) {
+            return MediaType.parseMediaType("image/webp");
+        }
+        return MediaType.IMAGE_JPEG;
+    }
 }
+

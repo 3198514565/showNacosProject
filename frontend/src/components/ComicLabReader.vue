@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   AlertCircle,
   BookOpen,
@@ -25,6 +25,8 @@ const pageIndex = ref(0)
 const loading = ref(true)
 const error = ref('')
 const content = ref(null)
+const textContent = ref('')
+const textLoading = ref(false)
 const previousBodyOverflow = document.body.style.overflow
 
 const chapters = computed(() => book.value?.chapters || [])
@@ -33,6 +35,11 @@ const images = computed(() => chapter.value?.images || [])
 const currentImage = computed(() => images.value[pageIndex.value] || '')
 const currentImageUrl = computed(() => currentImage.value ? imageUrl(currentImage.value) : '')
 const isVideoChapter = computed(() => images.value.some((filename) => isVideo(filename)))
+const isTextChapter = computed(() => images.value.some((filename) => isText(filename)))
+
+function isText(filename) {
+  return String(filename || '').toLowerCase().endsWith('.txt')
+}
 
 function isVideo(filename) {
   const name = String(filename || '').toLowerCase()
@@ -159,6 +166,36 @@ function imageUrl(filename) {
   return comicLabImageUrl(props.targetId, props.workId, chapterId.value, filename)
 }
 
+/** 小说章节只有一个 .txt 文件，直接取文本渲染 */
+async function loadText() {
+  const filename = images.value[0]
+  if (!filename || !isText(filename)) {
+    textContent.value = ''
+    return
+  }
+  textLoading.value = true
+  textContent.value = ''
+  try {
+    const response = await fetch(imageUrl(filename))
+    if (!response.ok) {
+      throw new Error(`正文读取失败（HTTP ${response.status}）`)
+    }
+    textContent.value = await response.text()
+  } catch (err) {
+    error.value = err.message || '正文读取失败'
+  } finally {
+    textLoading.value = false
+  }
+}
+
+watch(chapterId, () => {
+  if (isTextChapter.value) {
+    loadText()
+  } else {
+    textContent.value = ''
+  }
+})
+
 function resetScroll() {
   nextTick(() => content.value?.scrollTo({ top: 0, behavior: 'auto' }))
 }
@@ -216,7 +253,7 @@ onUnmounted(() => {
           <div class="min-w-0 flex-1">
             <h2 class="truncate text-sm font-semibold sm:text-base">{{ book?.title || '正在打开漫画' }}</h2>
             <p class="mt-0.5 text-[11px] text-slate-400">
-              {{ chapter ? `${chapter.title} · ${images.length} ${isVideoChapter ? '段视频' : '张图片'}` : '按目录顺序阅读' }}
+              {{ chapter ? `${chapter.title} · ${images.length} ${isVideoChapter ? '段视频' : (isTextChapter ? '章正文' : '张图片')}` : '按目录顺序阅读' }}
             </p>
           </div>
 
@@ -276,7 +313,12 @@ onUnmounted(() => {
       </div>
 
       <template v-else-if="chapter">
-        <div ref="content" class="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <div v-if="isTextChapter" class="min-h-0 flex-1 overflow-y-auto" style="background:#f5f1e8">
+          <article class="mx-auto max-w-3xl whitespace-pre-wrap px-5 py-8 text-[15px] leading-8 sm:px-8 sm:text-base" style="color:#1f2937">
+            {{ textLoading ? '正在读取正文…' : textContent }}
+          </article>
+        </div>
+        <div v-else ref="content" class="min-h-0 flex-1 overflow-y-auto overscroll-contain">
           <div v-if="mode === 'scroll'" class="mx-auto max-w-4xl bg-black shadow-2xl">
             <template v-for="(filename, index) in images" :key="filename">
               <video
@@ -339,7 +381,7 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <footer v-if="mode === 'page'" class="shrink-0 border-t border-white/10 bg-slate-900/95 px-4 py-3">
+        <footer v-if="mode === 'page' && !isTextChapter" class="shrink-0 border-t border-white/10 bg-slate-900/95 px-4 py-3">
           <div class="mx-auto flex max-w-3xl items-center justify-between gap-3">
             <button
               type="button"

@@ -44,9 +44,9 @@ public class ComicLabLibraryService {
     /** 视频封面单独存为 000.jpg，不参与章节阅读顺序 */
     private static final String MEDIA_COVER = "000.jpg";
     private static final Pattern IMAGE_NAME = Pattern.compile("\\d+\\.(?:jpg|jpeg|png|gif|webp)");
-    private static final Pattern MEDIA_NAME = Pattern.compile("\\d+\\.(?:jpg|jpeg|png|gif|webp|ts|mp4)");
+    private static final Pattern MEDIA_NAME = Pattern.compile("\\d+\\.(?:jpg|jpeg|png|gif|webp|ts|mp4|txt)");
     private static final Pattern ZIP_ENTRY = Pattern.compile(
-            "chapter-(\\d+)/(\\d+\\.(?:jpg|jpeg|png|gif|webp|ts|mp4))");
+            "chapter-(\\d+)/(\\d+\\.(?:jpg|jpeg|png|gif|webp|ts|mp4|txt))");
 
     /** 本机兜底的 ffmpeg 安装位置：配置项与 PATH 都找不到时才用它。 */
     private static final String[] FFMPEG_CANDIDATES = {
@@ -345,6 +345,8 @@ public class ComicLabLibraryService {
             summary.setImageCount(book.getImageCount());
             summary.setHasVideo(book.getChapters().stream().anyMatch(chapter ->
                     chapter.getImages().stream().anyMatch(ComicLabLibraryService::isVideoFilename)));
+            summary.setHasText(book.getChapters().stream().anyMatch(chapter ->
+                    chapter.getImages().stream().anyMatch(name -> name.toLowerCase(Locale.ROOT).endsWith(".txt"))));
             summary.setUpdatedAt(book.getUpdatedAt());
             if (!book.getChapters().isEmpty()) {
                 ComicLabBookVO.Chapter first = book.getChapters().get(0);

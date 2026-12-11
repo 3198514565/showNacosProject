@@ -87,7 +87,7 @@ public class ComicLabTargetService {
             throw new BusinessException(ResultCode.PARAM_ERROR, "必须确认授权");
         }
 
-        URI sampleUri = normalizeHttpsUri(request.getSampleUrl(), "作品示例地址");
+        URI sampleUri = normalizeUri(request.getSampleUrl(), "作品示例地址");
         if (!hasNumericId(sampleUri)) {
             throw new BusinessException(ResultCode.PARAM_ERROR, "作品示例地址必须包含数字 id 查询参数");
         }
@@ -96,11 +96,29 @@ public class ComicLabTargetService {
         String apiBase = normalizeApiBase(request.getApiBase());
         List<String> imageHosts = normalizeImageHosts(request.getImageHosts());
 
-        for (ComicLabTargetVO target : list()) {
-            if (target.getPageHost() != null && target.getPageHost().equalsIgnoreCase(pageHost)) {
+        for (ComicLabTargetVO existing : list()) {
+            if (existing.getPageHost() == null || !existing.getPageHost().equalsIgnoreCase(pageHost)) {
+                continue;
+            }
+            if (Boolean.TRUE.equals(existing.getBuiltIn())) {
                 throw new BusinessException(ResultCode.PARAM_ERROR,
                         "相同域名的靶场已存在，同一域名只需登记一次");
             }
+            if (Boolean.TRUE.equals(existing.getAutoRegistered())) {
+                // 自动保存的域名允许用「添加靶场」补全名称、API 与图片 CDN
+                String displayName = request.getName() == null ? "" : request.getName().trim();
+                existing.setName(displayName.isEmpty() ? pageHost : displayName);
+                existing.setSampleUrl(sampleUri.toString());
+                existing.setPagePath(pagePath);
+                existing.setPagePaths(List.of(pagePath));
+                existing.setApiBase(apiBase);
+                existing.setImageHosts(imageHosts);
+                existing.setAutoRegistered(false);
+                writeCustomTargets();
+                return existing;
+            }
+            throw new BusinessException(ResultCode.PARAM_ERROR,
+                    "相同域名的靶场已存在，同一域名只需登记一次");
         }
 
         ComicLabTargetVO target = new ComicLabTargetVO();
@@ -140,12 +158,15 @@ public class ComicLabTargetService {
     }
 
     /**
-     * 按 HTTPS、主机名和端口匹配白名单。同一域名只需登记一次，该域名下任意作品页均命中；
-     * 作品 id 从查询参数提取，API 与图片 CDN 仍按靶场配置走域名白名单，不会扩大到其他站点。
+     * 按主机名匹配已登记靶场。http / https、任意端口都可命中，
+     * 同一域名只需登记一次，该域名下任意作品页均命中。
      */
     public ComicLabTargetVO match(URI uri) {
-        if (uri == null || !"https".equalsIgnoreCase(uri.getScheme())
-                || uri.getHost() == null || uri.getUserInfo() != null || !isAllowedPort(uri.getPort())) {
+        if (uri == null || uri.getHost() == null || uri.getUserInfo() != null) {
+            return null;
+        }
+        String scheme = uri.getScheme();
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
             return null;
         }
         String host = uri.getHost().toLowerCase(Locale.ROOT);
@@ -155,6 +176,46 @@ public class ComicLabTargetService {
             }
         }
         return null;
+    }
+
+    /**
+     * 自动登记新域名：解析或内嵌播放遇到未登记的域名时先落盘再返回，
+     * 之后可在「靶场设置」里直接复用，不需要事先手动添加。
+     */
+    public synchronized ComicLabTargetVO autoRegister(String rawUrl) {
+        URI uri = normalizeUri(rawUrl, "页面地址");
+        String host = uri.getHost().toLowerCase(Locale.ROOT);
+        for (ComicLabTargetVO target : list()) {
+            if (target.getPageHost() == null || !target.getPageHost().equalsIgnoreCase(host)) {
+                continue;
+            }
+            // 自动保存的域名用最近一次访问的地址刷新示例地址，方便下次一键回填
+            if (Boolean.TRUE.equals(target.getAutoRegistered())
+                    && !Objects.equals(target.getSampleUrl(), uri.toString())) {
+                target.setSampleUrl(uri.toString());
+                target.setPagePath(uri.getPath());
+                writeCustomTargets();
+            }
+            return target;
+        }
+
+        ComicLabTargetVO target = new ComicLabTargetVO();
+        target.setId("auto-" + UUID.randomUUID());
+        String displayHost = uri.getPort() == -1 ? host : host + ":" + uri.getPort();
+        target.setName(displayHost);
+        target.setSampleUrl(uri.toString());
+        target.setPageHost(host);
+        String path = uri.getPath() == null || uri.getPath().isEmpty() ? "/" : uri.getPath();
+        target.setPagePath(path);
+        target.setPagePaths(List.of(path));
+        // 不写死内置靶场的 API：解析时按同源 /jbapi/manhua 兜底探测，避免拿到其他站点的数据
+        target.setImageHosts(new ArrayList<>(new LinkedHashSet<>(List.of(host, DEFAULT_IMAGE_HOST))));
+        target.setBuiltIn(false);
+        target.setAutoRegistered(true);
+        target.setCreatedAt(System.currentTimeMillis());
+        customTargets.add(target);
+        writeCustomTargets();
+        return target;
     }
 
     /**
@@ -176,7 +237,7 @@ public class ComicLabTargetService {
 
     private String normalizeApiBase(String rawApiBase) {
         String raw = rawApiBase == null || rawApiBase.isBlank() ? DEFAULT_API_BASE : rawApiBase.trim();
-        URI uri = normalizeHttpsUri(raw, "API 地址");
+        URI uri = normalizeUri(raw, "API 地址");
         if (uri.getRawQuery() != null || uri.getRawFragment() != null) {
             throw new BusinessException(ResultCode.PARAM_ERROR, "API 地址不允许包含查询参数或片段");
         }
@@ -200,7 +261,7 @@ public class ComicLabTargetService {
             if (!candidate.matches("^[A-Za-z][A-Za-z0-9+.-]*://.*")) {
                 candidate = "https://" + candidate;
             }
-            URI uri = normalizeHttpsUri(candidate, "图片地址");
+            URI uri = normalizeUri(candidate, "图片地址");
             if ((uri.getPath() != null && !uri.getPath().isEmpty() && !"/".equals(uri.getPath()))
                     || uri.getRawQuery() != null || uri.getRawFragment() != null) {
                 throw new BusinessException(ResultCode.PARAM_ERROR, "图片 CDN 只能填写主机名，不能包含路径或查询参数");
@@ -213,25 +274,22 @@ public class ComicLabTargetService {
         return new ArrayList<>(hosts);
     }
 
-    private URI normalizeHttpsUri(String rawUrl, String label) {
+    private URI normalizeUri(String rawUrl, String label) {
         if (rawUrl == null || rawUrl.isBlank()) {
             throw new BusinessException(ResultCode.PARAM_ERROR, label + "不能为空");
         }
         try {
             URI uri = URI.create(crawler.validateAndNormalize(rawUrl.trim()));
-            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
-                    || uri.getUserInfo() != null || !isAllowedPort(uri.getPort())) {
+            String scheme = uri.getScheme();
+            if ((!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                    || uri.getHost() == null || uri.getUserInfo() != null) {
                 throw new BusinessException(ResultCode.PARAM_ERROR,
-                        label + "仅允许无用户信息、默认端口或 443 端口的 HTTPS 地址");
+                        label + "仅允许不带用户信息的 http / https 地址");
             }
             return uri;
         } catch (IllegalArgumentException e) {
             throw new BusinessException(ResultCode.PARAM_ERROR, label + "格式无效");
         }
-    }
-
-    private boolean isAllowedPort(int port) {
-        return port == -1 || port == 443;
     }
 
     private boolean hasNumericId(URI uri) {

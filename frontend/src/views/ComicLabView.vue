@@ -21,10 +21,12 @@ import {
   X,
 } from 'lucide-vue-next'
 import {
+  buildComicLabEmbed,
   comicLabMovieDownloadUrl,
   downloadComicLabChapters,
   ensureComicLabMovie,
   fetchComicLabLibrary,
+  fetchComicLabTargets,
   parseComicLab,
   parseComicLabMovie,
 } from '../api/comicLab'
@@ -53,6 +55,10 @@ const libraryError = ref('')
 const readerWorkId = ref(null)
 const readerTargetId = ref('default')
 const targetPanelOpen = ref(false)
+const embedUrl = ref('')
+const embedHost = ref('')
+const embedLoading = ref(false)
+const savedTargets = ref([])
 
 const busy = computed(() => loading.value || downloading.value)
 const selectedCount = computed(() => selectedChapterIds.value.length)
@@ -87,7 +93,7 @@ async function handleParse() {
   movie.value = null
   selectedChapterIds.value = []
   if (!url.value.trim()) {
-    error.value = '请输入靶场漫画作品地址'
+    error.value = '请输入要解析的站点或作品地址'
     return
   }
 
@@ -96,10 +102,12 @@ async function handleParse() {
     const raw = url.value.trim()
     if (isMovieUrl(raw)) {
       movie.value = await parseComicLabMovie(raw)
+      loadSavedTargets()
       notice.value = `已获取完整版视频：${movie.value.duration || formatSeconds(movie.value.totalSeconds)}，共 ${movie.value.segmentCount} 个分片`
       return
     }
     const result = await parseComicLab(raw)
+    loadSavedTargets()
     if (result.listing && result.listing.length) {
       listing.value = result.listing
       notice.value = `这是作品列表页，共 ${result.listing.length} 部作品，点击任意作品继续解析`
@@ -110,9 +118,58 @@ async function handleParse() {
     notice.value = `解析成功，共 ${work.value.chapterCount} 个章节，其中 ${work.value.vipCount} 个 VIP 章节`
   } catch (err) {
     error.value = err.message || '作品解析失败'
+    // 解析不了（接口不兼容 / 有验证墙）就直接退回内嵌播放，输入地址即可在线观看，不必先下载
+    await openEmbed(url.value, { quiet: true })
   } finally {
     loading.value = false
   }
+}
+
+/** 内嵌播放：带验证墙或依赖登录态的站点，由浏览器直接加载官方播放页 */
+async function openEmbed(raw, { quiet = false } = {}) {
+  if (embedLoading.value) return false
+  const value = String(raw || '').trim()
+  if (!value) {
+    if (!quiet) error.value = '请输入要在线观看的页面地址'
+    return false
+  }
+  if (!quiet) {
+    error.value = ''
+    notice.value = ''
+  }
+  embedLoading.value = true
+  try {
+    const data = await buildComicLabEmbed(value)
+    embedHost.value = data.host
+    embedUrl.value = data.embedUrl
+    notice.value = `已在内嵌播放器加载 ${data.host}；该域名已自动保存，下次可直接选择`
+    loadSavedTargets()
+    return true
+  } catch (err) {
+    if (!quiet) error.value = err.message || '在线播放地址生成失败'
+    return false
+  } finally {
+    embedLoading.value = false
+  }
+}
+
+function handleEmbed() {
+  openEmbed(url.value)
+}
+
+/** 已保存的站点，后续可直接回填地址复用 */
+async function loadSavedTargets() {
+  try {
+    savedTargets.value = await fetchComicLabTargets()
+  } catch (error) {
+    // 读取失败不影响解析与播放
+  }
+}
+
+function useSavedTarget(target) {
+  if (!target?.sampleUrl) return
+  url.value = target.sampleUrl
+  notice.value = `已填入 ${target.name} 的地址，点击「解析作品」或「在线观看」继续`
 }
 
 /** 列表页选中作品后回填详情页地址并继续解析 */
@@ -295,7 +352,10 @@ function useTarget(target) {
   notice.value = `已添加「${target.name}」，作品地址已填入，点击「解析作品」即可继续`
 }
 
-onMounted(() => loadLibrary(1))
+onMounted(() => {
+  loadLibrary(1)
+  loadSavedTargets()
+})
 </script>
 
 <template>
@@ -315,11 +375,11 @@ onMounted(() => loadLibrary(1))
             class="inline-flex items-center gap-1.5 rounded-full border border-rose-200/70 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-600 dark:border-rose-400/20 dark:bg-rose-400/10 dark:text-rose-300"
           >
             <ShieldCheck :size="12" />
-            授权白名单 · novel-service · 8089
+            解析 + 在线观看 · novel-service · 8089
           </span>
-          <h1 class="mt-3 text-3xl font-semibold tracking-tight sm:text-4xl">授权靶场审计</h1>
+          <h1 class="mt-3 text-3xl font-semibold tracking-tight sm:text-4xl">漫画与视频在线解析</h1>
           <p class="mt-2 max-w-2xl text-sm leading-6 text-slate-500 dark:text-slate-400">
-            输入授权漫画靶场作品地址，自动解析章节目录，勾选需要验证的内容后打包下载到本地。
+            输入站点地址即可解析章节并下载；解析不了或需要登录态的站点，直接在内嵌播放器里在线观看，新域名会自动保存。
           </p>
         </div>
         <button
@@ -338,8 +398,8 @@ onMounted(() => loadLibrary(1))
     >
       <ShieldCheck :size="18" class="mt-0.5 shrink-0" />
       <p class="leading-6">
-        本模块只用于已授权靶场验证。后端只允许访问「靶场设置」中登记的作品域名、API 域名和图片 CDN，其他网址会被拒绝。
-        单次最多下载 {{ MAX_SELECTION }} 个章节，图片较多时可分批操作。
+        支持任意公开站点：能解析的漫画 / 视频 / 小说会自动入库并可下载；解析不了、有验证墙或依赖登录态的站点，会直接用内嵌播放器打开官方页面在线观看。
+        新访问的域名会自动保存到「靶场设置」，下次点一下即可复用。单次最多下载 {{ MAX_SELECTION }} 个章节。
       </p>
     </section>
 
@@ -347,7 +407,7 @@ onMounted(() => loadLibrary(1))
       class="mt-5 rounded-2xl border border-slate-200/80 bg-white/80 p-5 shadow-sm backdrop-blur dark:border-white/10 dark:bg-slate-900/60 sm:p-6"
     >
       <form @submit.prevent="handleParse">
-        <label for="comic-lab-url" class="text-sm font-medium">靶场作品地址</label>
+        <label for="comic-lab-url" class="text-sm font-medium">站点或作品地址</label>
         <div class="mt-2 flex flex-col gap-3 sm:flex-row">
           <input
             id="comic-lab-url"
@@ -376,11 +436,36 @@ onMounted(() => loadLibrary(1))
             <X :size="16" />
             取消
           </button>
+          <button
+            type="button"
+            :disabled="busy || embedLoading"
+            class="inline-flex items-center justify-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-600 transition-colors hover:bg-rose-100 disabled:opacity-60 dark:border-rose-400/20 dark:bg-rose-400/10 dark:text-rose-300 dark:hover:bg-rose-400/20"
+            @click="handleEmbed"
+          >
+            <Loader2 v-if="embedLoading" :size="16" class="animate-spin" />
+            <Play v-else :size="16" />
+            在线观看
+          </button>
         </div>
       </form>
 
+      <div v-if="savedTargets.length" class="mt-3 flex flex-wrap items-center gap-2">
+        <span class="text-[11px] text-slate-400">已保存站点：</span>
+        <button
+          v-for="target in savedTargets"
+          :key="target.id"
+          type="button"
+          class="inline-flex max-w-[14rem] items-center gap-1 truncate rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-500 transition-colors hover:border-rose-300 hover:text-rose-600 dark:border-white/10 dark:bg-slate-950/60 dark:text-slate-400 dark:hover:border-rose-400/50"
+          :title="target.sampleUrl"
+          @click="useSavedTarget(target)"
+        >
+          <ShieldCheck :size="11" class="shrink-0" />
+          <span class="truncate">{{ target.name }}</span>
+        </button>
+      </div>
+
       <p class="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
-        支持同一域名下的任意作品详情页（旧版 /h5/、新版 /ui_ojbk/）；也可以直接粘贴首页或分类列表页（如 /h5/?cid=26），解析后会列出作品供选择；视频播放页（/h5/pages/movie/movie-look.html?id=…）会解析完整版并支持下载。
+        能解析的站点会直接列出章节与下载入口；解析不了的站点会自动在内嵌播放器里打开官方页面，线上观看无需先下载。新访问的域名会自动保存到「靶场设置」，下次点上方标签即可复用。
       </p>
 
       <div
@@ -666,7 +751,7 @@ onMounted(() => loadLibrary(1))
             />
             <BookOpen v-else :size="36" class="absolute inset-0 m-auto text-slate-300" />
             <span class="absolute bottom-2 right-2 rounded-full bg-slate-950/70 px-2 py-1 text-[10px] text-white backdrop-blur">
-              {{ book.chapterCount }} 章 · {{ book.imageCount }} {{ book.hasVideo ? '段' : '张' }}
+              {{ book.chapterCount }} 章 · {{ book.hasVideo ? `${book.imageCount} 段` : (book.hasText ? '小说' : `${book.imageCount} 张`) }}
             </span>
           </div>
           <div class="p-4">
@@ -717,5 +802,41 @@ onMounted(() => loadLibrary(1))
       @close="readerWorkId = null"
     />
     <ComicLabTargetPanel v-if="targetPanelOpen" @close="targetPanelOpen = false" @use="useTarget" />
+
+    <Teleport to="body">
+      <div v-if="embedUrl" class="fixed inset-0 z-50 flex flex-col bg-slate-950/85 backdrop-blur">
+        <header class="flex shrink-0 flex-wrap items-center gap-3 border-b border-white/10 px-4 py-3 text-white">
+          <div class="min-w-0 flex-1">
+            <p class="flex items-center gap-2 text-sm font-medium">
+              <Play :size="14" class="text-rose-400" />
+              在线观看 · {{ embedHost }}
+            </p>
+            <p class="truncate text-[11px] text-white/50">{{ embedUrl }}</p>
+          </div>
+          <a
+            :href="embedUrl"
+            target="_blank"
+            rel="noreferrer noopener"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-white/20 px-3 py-1.5 text-xs text-white/80 transition-colors hover:bg-white/10"
+          >
+            新窗口打开
+          </a>
+          <button
+            type="button"
+            class="grid h-8 w-8 place-items-center rounded-lg text-white/70 transition-colors hover:bg-white/10 hover:text-white"
+            @click="embedUrl = ''"
+          >
+            <X :size="18" />
+          </button>
+        </header>
+        <iframe
+          :src="embedUrl"
+          class="min-h-0 w-full flex-1 border-0 bg-white"
+          referrerpolicy="no-referrer"
+          allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+          allowfullscreen
+        ></iframe>
+      </div>
+    </Teleport>
   </main>
 </template>

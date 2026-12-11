@@ -102,8 +102,8 @@ onUnmounted(() => {
         <header class="sticky top-0 z-10 flex items-center gap-3 border-b border-slate-200 bg-white/95 px-5 py-4 backdrop-blur dark:border-white/10 dark:bg-slate-900/95">
           <Settings :size="20" class="text-rose-500" />
           <div class="min-w-0 flex-1">
-            <h2 class="font-semibold">授权靶场设置</h2>
-            <p class="mt-0.5 text-xs text-slate-400">同一域名只需登记一次，该域名下任意作品页均可解析；接口结构需与当前靶场一致</p>
+            <h2 class="font-semibold">站点与靶场设置</h2>
+            <p class="mt-0.5 text-xs text-slate-400">解析或在线观看遇到的新域名会自动保存；同一域名只需一次，该域名下任意页面均可复用</p>
           </div>
           <button type="button" class="grid h-8 w-8 place-items-center rounded-lg hover:bg-slate-100 dark:hover:bg-white/5" @click="emit('close')">
             <X :size="18" />
@@ -130,6 +130,7 @@ onUnmounted(() => {
                 <p class="flex flex-wrap items-center gap-2 text-sm font-medium">
                   {{ target.name }}
                   <span v-if="target.builtIn" class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-500 dark:bg-white/5">内置</span>
+                  <span v-else-if="target.autoRegistered" class="rounded-full bg-sky-50 px-2 py-0.5 text-[10px] text-sky-600 dark:bg-sky-400/10 dark:text-sky-300">自动保存</span>
                 </p>
                 <p class="mt-1 truncate text-xs text-slate-400">{{ target.pageHost }} · 同域名任意作品页均可解析</p>
               </div>

@@ -38,6 +38,9 @@ public class ComicLabLibraryPageVO {
 
         private Boolean hasVideo;
 
+        /** 含纯文本章节（小说），前端据此调整计数文案 */
+        private Boolean hasText;
+
         private String coverUrl;
     }
 }

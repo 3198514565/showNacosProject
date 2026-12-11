@@ -23,6 +23,9 @@ public class ComicLabWorkVO {
 
     private Integer vipCount;
 
+    /** 作品类型：comic 漫画、book 小说，前端据此调整文案 */
+    private String workType;
+
     private List<Chapter> chapters = new ArrayList<>();
 
     /** 命中列表页/首页时返回作品清单，此时 workId 为 0、chapters 为空 */

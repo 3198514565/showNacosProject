@@ -29,5 +29,8 @@ public class ComicLabTargetVO {
 
     private Boolean builtIn;
 
+    /** 解析或内嵌播放时自动保存的域名，前端据此显示「自动保存」标记 */
+    private Boolean autoRegistered;
+
     private Long createdAt;
 }
