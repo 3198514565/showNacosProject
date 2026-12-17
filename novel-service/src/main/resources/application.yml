@@ -55,7 +55,7 @@ app:
   cors:
     allowed-origins: "${CORS_ALLOWED_ORIGINS:http://localhost:*,http://127.0.0.1:*}"
 
-# 视觉大模型（图生文）：api-key 留空则自动走本地规则兜底
+# 视觉 / 文本大模型（图生文、漫画 AI 分镜共用）：api-key 留空则自动走本地规则兜底
 ai:
   vision:
     provider: ${AI_VISION_PROVIDER:zhipu} # 可选 zhipu / qwen

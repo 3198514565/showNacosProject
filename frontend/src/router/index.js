@@ -17,6 +17,11 @@ const routes = [
     component: () => import('../views/ComicLabView.vue'),
   },
   {
+    path: '/novel-comics',
+    name: 'novel-comics',
+    component: () => import('../views/NovelComicView.vue'),
+  },
+  {
     path: '/novels',
     name: 'novels',
     component: () => import('../views/NovelLibraryView.vue'),

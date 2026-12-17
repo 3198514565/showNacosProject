@@ -46,6 +46,13 @@ const currentYear = new Date().getFullYear()
             娱乐
           </RouterLink>
           <RouterLink
+            to="/novel-comics"
+            class="rounded-lg px-3 py-1.5 text-sm text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/5 dark:hover:text-white"
+            active-class="bg-slate-100 text-slate-900 dark:bg-white/10 dark:text-white"
+          >
+            小说漫画
+          </RouterLink>
+          <RouterLink
             to="/comic-lab"
             class="rounded-lg px-3 py-1.5 text-sm text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/5 dark:hover:text-white"
             active-class="bg-slate-100 text-slate-900 dark:bg-white/10 dark:text-white"

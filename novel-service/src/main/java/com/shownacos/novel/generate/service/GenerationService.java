@@ -235,7 +235,13 @@ public class GenerationService {
             if ("video".equals(mode) || (prepared != null && "video".equals(prepared.kind()))) {
                 throw new BusinessException(ResultCode.PARAM_ERROR, "保脸模式只支持生成图片");
             }
-            if (!comfyUIClient.hasFaceSwapNode() && comfyUIClient.qwenEditModels() == null) {
+            boolean reactorAvailable = comfyUIClient.hasFaceSwapNode();
+            if (prepared != null && !reactorAvailable) {
+                throw new BusinessException(ResultCode.REMOTE_ERROR,
+                        "自定义工作流只能在原工作流末尾接入 ReActor 保脸，本机未检测到该节点；"
+                                + "请安装 ComfyUI-ReActor，或取消自定义工作流后使用内置保脸流程");
+            }
+            if (!reactorAvailable && comfyUIClient.qwenEditModels() == null) {
                 throw new BusinessException(ResultCode.REMOTE_ERROR,
                         "保脸模式需要本机安装 Qwen-Image-Edit 模型（qwen_image_edit + qwen_2.5_vl + vae）"
                                 + "或 ReActor 换脸节点，两者都没有，请先装一个");
@@ -614,8 +620,8 @@ public class GenerationService {
         boolean video = "video".equals(ctx.mode());
         // 保脸模式：参考图只提供脸，构图交给提示词，所以不做图生图（否则构图会被参考图锁死）
         boolean faceSwap = request.isFaceSwap() && !video;
-        // 保脸优先级：Qwen-Image-Edit（脸和构图解耦，效果最自然）> ReActor 换脸
-        if (faceSwap) {
+        // 只有内置流程才自动选择 Qwen；用户明确选择的工作流必须继续执行，并在保存前接入 ReActor
+        if (faceSwap && ctx.prepared() == null) {
             ComfyUIClient.QwenEditModels qwen = comfyUIClient.qwenEditModels();
             String faceImage = firstNonBlank(request.getRefImage(), request.getImageName());
             if (qwen != null && faceImage != null) {

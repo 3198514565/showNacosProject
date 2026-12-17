@@ -565,10 +565,11 @@ public class ComfyWorkflowFactory {
         Map<String, Object> saveInputs = inputsOf(graph.get(saveId));
         Object imagesLink = saveInputs.get("images");
 
-        // 复用已有的 LoadImage（图生图的参考图）；文生图则新增一张
+        // 只复用确实加载了参考脸的节点；多图工作流里的第一个 LoadImage 可能是姿势图、背景图等其他输入
         String faceNodeId = null;
         for (Map.Entry<String, Object> entry : graph.entrySet()) {
-            if (isClass(entry.getValue(), "LoadImage")) {
+            if (isClass(entry.getValue(), "LoadImage")
+                    && faceImageName.equals(inputsOf(entry.getValue()).get("image"))) {
                 faceNodeId = entry.getKey();
                 break;
             }

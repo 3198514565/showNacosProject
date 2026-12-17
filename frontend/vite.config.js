@@ -16,6 +16,11 @@ export default defineConfig({
         target: 'http://127.0.0.1:8089',
         changeOrigin: true,
       },
+      // 小说转漫画（分镜项目与条漫阅读，同样由 novel-service 提供）
+      '/api/comics': {
+        target: 'http://127.0.0.1:8089',
+        changeOrigin: true,
+      },
       // AI 内容生成与 ComfyUI 对接（novel-service，8089）
       '/api/generate': {
         target: 'http://127.0.0.1:8089',

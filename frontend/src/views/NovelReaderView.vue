@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Search,
   Sun,
+  Wand2,
   X,
 } from 'lucide-vue-next'
 import { chapterDownloadUrl, fetchNovelChapter, fetchNovelDetail, novelDownloadUrl } from '../api/novels'
@@ -247,6 +248,14 @@ function formatWords(count) {
         </RouterLink>
 
         <div class="flex items-center gap-2">
+          <RouterLink
+            v-if="novel && chapter"
+            :to="{ path: '/novel-comics', query: { novelId: novel.id, chapterId: chapter.id } }"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-fuchsia-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-fuchsia-500"
+          >
+            <Wand2 :size="13" />
+            生成漫画
+          </RouterLink>
           <a
             v-if="novel"
             :href="novelDownloadUrl(novel.id)"
